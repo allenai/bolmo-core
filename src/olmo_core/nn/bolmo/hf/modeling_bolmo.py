@@ -1058,14 +1058,43 @@ class BolmoModel(BolmoPreTrainedModel):
         if use_cache and past_key_values is None:
             past_key_values = DynamicCache(config=self.config)
 
+        past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
         if cache_position is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
-            cache_position: torch.Tensor = torch.arange(
+            cache_position = torch.arange(
                 past_seen_tokens, past_seen_tokens + h_patch.shape[1], device=device
             )
 
+        # The global layers see left-padded patches, not the original bytes.
+        # Keep prefill padding out of attention even after decoding starts.
+        if boundary_mask is not None:
+            n_boundaries = boundary_mask.sum(-1)
+            patch_padding = h_patch.shape[1] - n_boundaries
+            if past_key_values is not None:
+                past_key_values._bolmo_patch_padding = patch_padding
+        else:
+            patch_padding = getattr(past_key_values, "_bolmo_patch_padding", None)
+
         if position_ids is None:
-            position_ids = cache_position.unsqueeze(0)  # type: ignore
+            position_ids = cache_position.unsqueeze(0)
+            if patch_padding is not None and batch_size > 1:
+                position_ids = (position_ids - patch_padding[:, None]).clamp_min(0)
+
+        # Leave prepared causal masks and the unpadded single-row fast path alone.
+        needs_mask = batch_size > 1 if attention_mask is None else (
+            isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2
+        )
+        if patch_padding is not None and h_patch.numel() and needs_mask:
+            width = past_seen_tokens + h_patch.shape[1]
+            patch_mask = torch.arange(width, device=device)[None, :] >= patch_padding[:, None]
+            if attention_mask is not None:
+                if boundary_mask is not None and attention_mask.shape == boundary_mask.shape:
+                    # Keep the byte mask at the same boundaries selected by _pool.
+                    patch_mask = patch_mask.masked_scatter(
+                        patch_mask, attention_mask[boundary_mask].bool()
+                    )
+                else:
+                    patch_mask &= attention_mask.bool()
+            attention_mask = patch_mask
 
         # It may already have been prepared by e.g. `generate`
         if not isinstance(causal_mask_mapping := attention_mask, dict):
@@ -1105,8 +1134,6 @@ class BolmoModel(BolmoPreTrainedModel):
             # should add better left-pad support but this only affects prefill so OK for now
             # although super inefficient!
             if boundary_mask is not None: # prefill
-                n_boundaries = boundary_mask.sum(-1)
-
                 for i, current_n_boundaries in enumerate(n_boundaries):
                     h_patch[i, -current_n_boundaries:] = h_patch[i, :current_n_boundaries].clone()
 
@@ -1124,8 +1151,6 @@ class BolmoModel(BolmoPreTrainedModel):
                 )
 
             if boundary_mask is not None: # prefill
-                n_boundaries = boundary_mask.sum(-1)
-
                 for i, current_n_boundaries in enumerate(n_boundaries):
                     h_patch_after_global[i, :current_n_boundaries] = h_patch_after_global[i, -current_n_boundaries:].clone()
         else:
